@@ -1,0 +1,122 @@
+[
+  {
+    "id": "INC-001",
+    "date": "2026-09-18",
+    "service": "payments-api",
+    "symptoms": "HTTP 503 Service Unavailable on POST /v1/charges (error rate 42%). Logs: FATAL: remaining connection slots are reserved for non-replication superuser connections; sqlalchemy.exc.TimeoutError: QueuePool limit of size 10 overflow 5 reached, connection timed out, timeout 30.00.",
+    "root_cause": "Database connection pool exhaustion caused by slow payment reconciliation queries holding connections past the 30s pool timeout.",
+    "fix_worked": "Increased SQLAlchemy pool_size from 10 to 25, set max_overflow=10, and raised PgBouncer default_pool_size to 80.",
+    "fix_failed": "Restarting payments-api Kubernetes pods (connections immediately re-saturated within 90 seconds).",
+    "minutes": 58
+  },
+  {
+    "id": "INC-002",
+    "date": "2026-09-25",
+    "service": "redis-cluster-2",
+    "symptoms": "HTTP 504 Gateway Timeout across checkout endpoints; cache hit ratio dropped from 96% to 18%. Redis INFO stats: evicted_keys=48210/min, used_memory_peak_perc=99.98%, maxmemory_policy=allkeys-lru.",
+    "root_cause": "Unbounded session payload keys filled Redis memory, triggering aggressive LRU key eviction and cascading cache misses to Postgres.",
+    "fix_worked": "Raised Redis maxmemory from 4GB to 8GB and deployed explicit 3600s TTL on all session and cart keys.",
+    "fix_failed": "Running FLUSHALL to clear Redis cache (triggered a thundering herd that overloaded Postgres for 15 minutes).",
+    "minutes": 52
+  },
+  {
+    "id": "INC-003",
+    "date": "2026-10-03",
+    "service": "kafka-consumer-billing",
+    "symptoms": "Consumer group billing-invoices-cg lag spiked from 200 to 240,000 messages immediately after deploy v2.14.0. Logs: org.apache.kafka.clients.consumer.CommitFailedException: Offset commit cannot be completed since the group has already rebalanced; HTTP 500 on invoice status webhook.",
+    "root_cause": "Deploy v2.14.0 introduced a synchronous N+1 external tax lookup per message, exceeding max.poll.interval.ms and causing an endless consumer rebalance storm.",
+    "fix_worked": "Rolled back kafka-consumer-billing deployment from v2.14.0 to v2.13.8 via ArgoCD; lag drained in 6 minutes.",
+    "fix_failed": "Scaling consumer replicas from 4 to 12 (extra pods joined the rebalance loop and increased partition thrashing).",
+    "minutes": 49
+  },
+  {
+    "id": "INC-004",
+    "date": "2026-10-11",
+    "service": "nginx-ingress",
+    "symptoms": "External clients receiving HTTP 526 / TLS handshake failures on api.prod.example.internal. Logs: SSL_do_handshake() failed (SSL: error:0A000086:SSL routines::certificate verify failed); x509: certificate has expired or is not yet valid.",
+    "root_cause": "Let's Encrypt TLS certificate on ingress secret prod-api-tls expired after DNS-01 cert-manager webhook silently failed renewal.",
+    "fix_worked": "Fixed cert-manager webhook RBAC, triggered manual CertificateRequest renewal, and verified new secret reload in nginx-ingress.",
+    "fix_failed": "Restarting ingress-nginx controller pods (continued serving the same expired certificate from the Kubernetes secret).",
+    "minutes": 41
+  },
+  {
+    "id": "INC-005",
+    "date": "2026-10-19",
+    "service": "auth-service",
+    "symptoms": "HTTP 503 on POST /oauth/token (p99 latency 14.2s). Logs: FATAL: remaining connection slots are reserved for non-replication superuser connections; psycopg2.OperationalError: connection to server at postgres-primary failed: FATAL: sorry, too many clients already.",
+    "root_cause": "Morning login traffic burst exhausted the per-pod database connection pool and Postgres max_connections limit.",
+    "fix_worked": "Increased auth-service DB pool_size configuration, enabled PgBouncer transaction pooling, and raised postgres-primary max_connections buffer.",
+    "fix_failed": "Rolling restart of auth-service deployment (new pods immediately opened full pools and hit the same connection ceiling).",
+    "minutes": 36
+  },
+  {
+    "id": "INC-006",
+    "date": "2026-10-27",
+    "service": "search-indexer",
+    "symptoms": "HTTP 429 Too Many Requests from indexing pipeline; product updates delayed by 25 minutes. Logs: EsRejectedExecutionException[rejected execution of coordinating operation on queue capacity 200]; bulk request failed.",
+    "root_cause": "Catalog backfill job sent oversized 5,000-document bulk payloads concurrently, saturating the search cluster write thread pool queue.",
+    "fix_worked": "Reduced bulk batch size from 5,000 to 1,000 documents and enabled exponential backoff with jitter on HTTP 429.",
+    "fix_failed": "Adding 2 read-replica search nodes during the spike (write thread queues on primary shards remained saturated).",
+    "minutes": 44
+  },
+  {
+    "id": "INC-007",
+    "date": "2026-11-04",
+    "service": "redis-cluster-2",
+    "symptoms": "HTTP 502 Bad Gateway on catalog API; Redis cache hit rate collapsed from 94% to 22%. Logs: RedisWarning: evicted_keys rate 1,450/sec; OOM command not allowed when used_memory > 'maxmemory' on SETEX.",
+    "root_cause": "New personalization feature wrote large unexpiring JSON blobs to redis-cluster-2, triggering constant LRU evictions of hot catalog keys.",
+    "fix_worked": "Increased Redis maxmemory from 8GB to 12GB and enforced a 1800s TTL on personalization cache keys.",
+    "fix_failed": "Flushing the Redis cluster cache (caused immediate database CPU spike to 99% and prolonged outage).",
+    "minutes": 24
+  },
+  {
+    "id": "INC-008",
+    "date": "2026-11-12",
+    "service": "postgres-primary",
+    "symptoms": "HTTP 504 Gateway Timeout on order creation and user profile updates. Logs: ERROR: canceling statement due to lock timeout; Process 18492 waiting for AccessExclusiveLock on relation orders acquired by process 17201.",
+    "root_cause": "An ad-hoc migration script acquired an AccessExclusiveLock on the orders table while waiting behind a long-running reporting query, blocking all writes.",
+    "fix_worked": "Terminated the blocking reporting backend via pg_terminate_backend(17201) and enforced lock_timeout='3s' and statement_timeout='15s'.",
+    "fix_failed": "Restarting read-replica instances (lock contention was strictly on postgres-primary).",
+    "minutes": 38
+  },
+  {
+    "id": "INC-009",
+    "date": "2026-11-20",
+    "service": "orders-api",
+    "symptoms": "HTTP 500 and HTTP 503 errors spiking to 31% during flash sale. Logs: FATAL: remaining connection slots are reserved for non-replication superuser connections; TimeoutError: QueuePool limit of size 10 overflow 5 reached.",
+    "root_cause": "Flash-sale concurrency exhausted orders-api database connection pool and saturated available Postgres connection slots.",
+    "fix_worked": "Increased orders-api connection pool size (pool_size=30, max_overflow=15) and routed traffic through PgBouncer transaction pool.",
+    "fix_failed": "Restarting orders-api pods (failed immediately as traffic reconnected and drained the small pool again).",
+    "minutes": 18
+  },
+  {
+    "id": "INC-010",
+    "date": "2026-11-28",
+    "service": "kafka-consumer-billing",
+    "symptoms": "Kafka lag climbed to 185,000 messages 8 minutes after release v2.18.2. Logs: CommitFailedException: consumer poll interval exceeded; HTTP 502 from downstream ledger-sync timeout.",
+    "root_cause": "Release v2.18.2 changed batching to single-record synchronous ledger calls, causing poll timeouts and continuous group rebalances.",
+    "fix_worked": "Rolled back kafka-consumer-billing to v2.18.1 immediately; rebalance stopped and lag cleared in 4 minutes.",
+    "fix_failed": "Scaling consumer pods from 6 to 16 (amplified rebalance frequency and left partitions unassigned).",
+    "minutes": 16
+  },
+  {
+    "id": "INC-011",
+    "date": "2026-12-05",
+    "service": "payments-api",
+    "symptoms": "HTTP 502 Bad Gateway on 100% of EUR card settlements. Logs: upstream timed out (110: Connection timed out) while SSL handshaking to upstream gateway-eu.psp.example; TLS alert handshake failure.",
+    "root_cause": "Upstream payment processor rotated its intermediate CA certificate, breaking mTLS verification in payments-api truststore.",
+    "fix_worked": "Updated the pinned intermediate CA bundle ConfigMap in payments-api and failed over to secondary PSP endpoint during rollout.",
+    "fix_failed": "Increasing nginx-ingress proxy_buffer_size and proxy_read_timeout (requests still failed at TLS handshake).",
+    "minutes": 29
+  },
+  {
+    "id": "INC-012",
+    "date": "2026-12-11",
+    "service": "auth-service",
+    "symptoms": "HTTP 503 on session validation; Redis cache hit rate fell to 27%. Logs: redis-cluster-2 evicted_keys=980/sec; auth-service falling back to postgres-primary for token introspection.",
+    "root_cause": "Redis memory pressure caused token cache evictions, forcing auth-service to hit Postgres on every request.",
+    "fix_worked": "Raised redis-cluster-2 maxmemory limit and added TTL jitter (3600s +/- 300s) to refresh-token cache entries.",
+    "fix_failed": "Flushing redis-cluster-2 keys (worsened database fallback load).",
+    "minutes": 14
+  }
+]
